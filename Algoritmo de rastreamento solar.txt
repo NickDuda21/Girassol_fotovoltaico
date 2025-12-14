@@ -1,0 +1,804 @@
+#include <Wire.h>
+#include <Rtc_Pcf8563.h>
+#include <avr/pgmspace.h>
+
+typedef struct {
+    unsigned long RTC_TIME;
+    unsigned long RTC_DATE;
+    char RTC_TIME_C[20];
+    char RTC_DATE_C[20];
+} STATE_VAR;
+
+STATE_VAR FSM1_VAR;
+
+Rtc_Pcf8563 rtc;
+
+const int potPin1 = A0;       // Potenciômetro Motor 1
+const int potPin2 = A1;       // Potenciômetro Motor 2
+
+// Ponte H L298N
+const int IN1 = 7;            
+const int IN2 = 8;
+const int ENA = 6;            // PWM Motor 1
+
+const int IN3 = 3;            
+const int IN4 = 4;
+const int ENB = 5;            // PWM Motor 2
+
+const float POS_MIN1 = 14.08;
+const float POS_MAX1 = 163.93;
+const int val_min1 = 48;   // leitura mínima com atuador recolhido
+const int val_max1 = 559;  // leitura máxima com atuador estendido
+
+const float POS_MIN2 = 10.75;
+const float POS_MAX2 = 168.91;
+const int val_min2 = 55;   // leitura mínima com atuador recolhido
+const int val_max2 = 865;  // leitura máxima com atuador estendido
+
+const float K_p1 = 15;
+const float K_i1 = 3;
+const float K_d1 = 1;
+const float K_p2 = 7;
+const float K_i2 = 2.8;
+const float K_d2 = 1;
+const float tolerancia = 2.0;
+float integral1 = 0.0;
+unsigned long tempoAnterior1 = 0;
+float erroAnterior1 = 0.0;
+float integral2 = 0.0;
+unsigned long tempoAnterior2 = 0;
+float erroAnterior2 = 0.0;
+bool motor2_ajustado = false;  // flag para controlar ajuste diário do motor 2
+float posAtual1;
+float posAtual2;
+float posDesejada1;
+float posDesejada2;
+float erro1;
+float erro2;
+float saidaPID1;
+float saidaPID2;
+int pwm1;
+int pwm2;
+
+// Tabelas de posições
+const int posicoes_janeiro[31][8] PROGMEM = {
+  {30, 73, 118, 157, 163, 201, 240, 274},
+  {31, 74, 119, 157, 163, 201, 240, 273},
+  {31, 74, 119, 158, 162, 201, 239, 273},
+  {32, 75, 119, 158, 162, 201, 239, 273},
+  {32, 75, 120, 159, 162, 200, 239, 273},
+  {32, 76, 120, 159, 162, 200, 239, 273},
+  {33, 76, 121, 159, 162, 200, 238, 272},
+  {33, 77, 121, 160, 162, 200, 238, 272},
+  {34, 77, 122, 160, 162, 199, 238, 272},
+  {34, 78, 122, 160, 162, 199, 238, 272},
+  {35, 78, 123, 161, 162, 199, 237, 271},
+  {35, 79, 123, 161, 162, 198, 237, 271},
+  {36, 79, 124, 161, 162, 198, 237, 271},
+  {36, 80, 124, 162, 162, 198, 236, 271},
+  {37, 80, 124, 162, 162, 198, 236, 271},
+  {37, 81, 125, 162, 163, 198, 237, 271},
+  {37, 81, 125, 163, 164, 199, 237, 271},
+  {38, 82, 126, 163, 164, 199, 237, 271},
+  {38, 82, 126, 163, 165, 199, 237, 271},
+  {39, 83, 127, 163, 165, 199, 237, 271},
+  {39, 83, 127, 164, 166, 199, 237, 271},
+  {40, 84, 128, 164, 166, 199, 237, 271},
+  {40, 84, 128, 164, 166, 199, 237, 271},
+  {41, 85, 128, 164, 167, 200, 237, 271},
+  {41, 85, 129, 165, 167, 200, 237, 271},
+  {42, 86, 129, 165, 167, 200, 237, 271},
+  {42, 86, 130, 165, 168, 199, 237, 271},
+  {43, 87, 130, 165, 168, 199, 236, 271},
+  {43, 87, 130, 165, 168, 199, 236, 270},
+  {44, 88, 131, 165, 168, 199, 236, 270},
+  {44, 88, 131, 166, 169, 199, 236, 270}
+};
+
+const int posicoes_fevereiro[28][8] PROGMEM = {
+  {45, 89, 132, 166, 169, 199, 236, 270},
+  {45, 89, 132, 166, 169, 199, 235, 269},
+  {46, 90, 132, 166, 169, 198, 235, 269},
+  {46, 90, 133, 166, 169, 198, 235, 269},
+  {47, 91, 133, 166, 169, 198, 234, 268},
+  {47, 91, 133, 166, 169, 198, 234, 268},
+  {48, 91, 134, 166, 169, 197, 234, 268},
+  {48, 92, 134, 166, 169, 197, 233, 267},
+  {49, 92, 134, 166, 169, 197, 233, 267},
+  {49, 93, 135, 166, 169, 197, 232, 267},
+  {50, 93, 135, 166, 169, 196, 232, 266},
+  {50, 94, 135, 166, 169, 196, 231, 266},
+  {51, 94, 136, 166, 169, 196, 231, 265},
+  {51, 95, 136, 166, 169, 195, 231, 265},
+  {52, 95, 136, 166, 169, 195, 230, 264},
+  {52, 96, 136, 166, 169, 195, 230, 264},
+  {53, 96, 137, 166, 169, 194, 229, 263},
+  {53, 97, 137, 166, 169, 194, 229, 263},
+  {54, 97, 137, 166, 168, 193, 228, 262},
+  {54, 97, 138, 166, 168, 193, 228, 262},
+  {55, 98, 138, 166, 168, 193, 227, 261},
+  {55, 98, 138, 166, 168, 192, 227, 261},
+  {56, 99, 138, 166, 168, 192, 226, 260},
+  {56, 99, 138, 166, 168, 192, 226, 260},
+  {57, 100, 139, 166, 167, 191, 225, 259},
+  {57, 100, 139, 166, 167, 191, 225, 259},
+  {58, 101, 139, 165, 167, 190, 224, 258},
+  {58, 101, 139, 165, 167, 190, 224, 258}
+};
+
+const int posicoes_marco[31][8] PROGMEM = {
+  {59, 101, 140, 165, 167, 190, 223, 257},
+  {60, 102, 140, 165, 166, 189, 223, 257},
+  {60, 102, 140, 165, 166, 189, 222, 256},
+  {61, 103, 140, 165, 166, 188, 222, 256},
+  {61, 103, 140, 165, 166, 188, 221, 255},
+  {62, 104, 141, 165, 165, 188, 221, 255},
+  {62, 104, 141, 165, 165, 187, 220, 254},
+  {63, 104, 141, 164, 165, 187, 220, 254},
+  {63, 105, 141, 164, 165, 187, 219, 253},
+  {64, 105, 141, 164, 165, 186, 219, 253},
+  {64, 106, 142, 164, 164, 186, 218, 252},
+  {65, 106, 142, 164, 164, 186, 218, 252},
+  {66, 107, 142, 164, 164, 185, 217, 251},
+  {66, 107, 142, 164, 164, 185, 217, 251},
+  {67, 108, 142, 164, 164, 185, 217, 250},
+  {67, 108, 143, 164, 164, 185, 216, 250},
+  {68, 108, 143, 163, 164, 185, 216, 250},
+  {68, 109, 143, 163, 164, 185, 216, 250},
+  {69, 109, 143, 163, 164, 185, 216, 249},
+  {70, 110, 143, 163, 164, 184, 215, 249},
+  {70, 110, 143, 163, 164, 184, 215, 249},
+  {71, 111, 144, 163, 164, 184, 215, 248},
+  {71, 111, 144, 163, 164, 184, 215, 248},
+  {72, 111, 144, 163, 164, 184, 215, 248},
+  {73, 112, 144, 163, 164, 184, 214, 248},
+  {73, 112, 144, 163, 164, 184, 214, 247},
+  {74, 113, 145, 163, 164, 184, 214, 247},
+  {75, 113, 145, 163, 164, 184, 214, 247},
+  {75, 114, 145, 163, 164, 184, 214, 247},
+  {76, 114, 145, 163, 164, 184, 214, 246},
+  {76, 115, 146, 163, 164, 184, 214, 246}
+};
+
+const int posicoes_abril[30][8] PROGMEM = {
+  {77, 115, 146, 163, 164, 184, 213, 246},
+  {78, 116, 146, 163, 165, 184, 213, 246},
+  {78, 116, 146, 163, 165, 184, 213, 246},
+  {79, 117, 146, 163, 165, 184, 213, 245},
+  {80, 117, 147, 163, 165, 184, 213, 245},
+  {80, 118, 147, 163, 165, 184, 213, 245},
+  {81, 118, 147, 163, 165, 184, 213, 245},
+  {82, 119, 147, 163, 165, 184, 213, 245},
+  {82, 119, 148, 163, 165, 184, 213, 245},
+  {83, 119, 148, 163, 165, 184, 212, 244},
+  {83, 120, 148, 163, 166, 184, 212, 244},
+  {84, 120, 149, 163, 166, 184, 212, 244},
+  {85, 121, 149, 163, 166, 184, 212, 244},
+  {85, 121, 149, 163, 166, 184, 212, 244},
+  {86, 122, 149, 163, 166, 184, 212, 244},
+  {87, 122, 150, 164, 166, 184, 212, 244},
+  {87, 123, 150, 164, 167, 185, 212, 244},
+  {88, 123, 150, 164, 167, 185, 212, 243},
+  {89, 124, 151, 164, 167, 185, 212, 243},
+  {89, 124, 151, 164, 167, 185, 212, 243},
+  {90, 125, 151, 164, 167, 185, 212, 243},
+  {91, 125, 152, 165, 168, 185, 212, 243},
+  {91, 126, 152, 165, 168, 185, 212, 243},
+  {92, 127, 152, 165, 168, 185, 212, 243},
+  {93, 127, 153, 165, 168, 186, 212, 243},
+  {93, 128, 153, 165, 168, 186, 212, 243},
+  {94, 128, 153, 166, 169, 186, 213, 243},
+  {95, 129, 154, 166, 169, 186, 213, 243},
+  {95, 129, 154, 166, 169, 186, 213, 243},
+  {96, 130, 154, 166, 169, 187, 213, 243}
+};
+
+const int posicoes_maio[31][8] PROGMEM = {
+  {97, 130, 155, 167, 170, 187, 213, 243},
+  {97, 131, 155, 167, 170, 187, 213, 243},
+  {98, 131, 155, 167, 170, 187, 213, 243},
+  {99, 132, 156, 167, 171, 187, 213, 243},
+  {99, 132, 156, 168, 171, 187, 213, 243},
+  {100, 133, 157, 168, 171, 188, 213, 243},
+  {101, 133, 157, 168, 171, 188, 213, 243},
+  {101, 134, 157, 169, 172, 188, 214, 243},
+  {102, 134, 158, 169, 172, 188, 214, 243},
+  {102, 135, 158, 169, 172, 189, 214, 243},
+  {103, 135, 159, 170, 173, 189, 214, 243},
+  {104, 136, 159, 170, 173, 189, 214, 243},
+  {104, 136, 159, 170, 173, 189, 214, 243},
+  {105, 137, 160, 171, 174, 190, 214, 243},
+  {105, 137, 160, 171, 174, 190, 214, 243},
+  {106, 138, 160, 171, 174, 190, 215, 243},
+  {107, 138, 161, 172, 175, 190, 215, 243},
+  {107, 139, 161, 172, 175, 190, 215, 243},
+  {108, 139, 162, 172, 175, 191, 215, 244},
+  {108, 140, 162, 173, 176, 191, 215, 244},
+  {109, 140, 162, 173, 176, 191, 215, 244},
+  {109, 140, 163, 173, 176, 191, 215, 244},
+  {110, 141, 163, 174, 177, 192, 216, 244},
+  {110, 141, 164, 174, 177, 192, 216, 244},
+  {111, 142, 164, 174, 177, 192, 216, 244},
+  {111, 142, 164, 175, 177, 192, 216, 244},
+  {112, 143, 165, 175, 178, 193, 216, 244},
+  {112, 143, 165, 176, 178, 193, 216, 244},
+  {113, 144, 165, 176, 178, 193, 217, 244},
+  {113, 144, 166, 176, 179, 193, 217, 244},
+  {114, 144, 166, 177, 179, 194, 217, 244}
+};
+
+const int posicoes_junho[30][8] PROGMEM = {
+  {114, 145, 166, 177, 179, 194, 217, 245},
+  {115, 145, 167, 177, 180, 194, 217, 245},
+  {115, 145, 167, 178, 180, 194, 217, 245},
+  {115, 146, 168, 178, 180, 195, 218, 245},
+  {116, 146, 168, 178, 181, 195, 218, 245},
+  {116, 146, 168, 179, 181, 195, 218, 245},
+  {116, 147, 168, 179, 181, 195, 218, 245},
+  {117, 147, 169, 179, 181, 195, 218, 245},
+  {117, 147, 169, 180, 182, 196, 218, 245},
+  {117, 148, 169, 180, 182, 196, 218, 245},
+  {118, 148, 170, 180, 182, 196, 218, 245},
+  {118, 148, 170, 180, 182, 196, 219, 245},
+  {118, 148, 170, 181, 183, 196, 219, 246},
+  {118, 149, 170, 181, 183, 197, 219, 246},
+  {119, 149, 171, 181, 183, 197, 219, 246},
+  {119, 149, 171, 182, 183, 197, 219, 246},
+  {119, 149, 171, 182, 184, 197, 219, 246},
+  {119, 150, 171, 182, 184, 197, 219, 246},
+  {119, 150, 172, 182, 184, 197, 219, 246},
+  {119, 150, 172, 183, 184, 197, 220, 246},
+  {120, 150, 172, 183, 184, 198, 220, 246},
+  {120, 150, 172, 183, 184, 198, 220, 246},
+  {120, 150, 172, 183, 185, 198, 220, 246},
+  {120, 150, 172, 183, 185, 198, 220, 246},
+  {120, 150, 172, 184, 185, 198, 220, 246},
+  {120, 151, 173, 184, 185, 198, 220, 246},
+  {120, 151, 173, 184, 185, 198, 220, 246},
+  {120, 151, 173, 184, 185, 198, 220, 247},
+  {120, 151, 173, 184, 185, 198, 220, 247},
+  {120, 151, 173, 184, 185, 198, 220, 247}
+};
+
+const int posicoes_julho[31][8] PROGMEM = {
+  {120, 151, 173, 184, 185, 198, 220, 247},
+  {120, 151, 173, 184, 185, 198, 220, 247},
+  {120, 151, 173, 184, 185, 198, 220, 247},
+  {120, 151, 173, 185, 185, 198, 220, 247},
+  {119, 150, 173, 185, 186, 198, 220, 247},
+  {119, 150, 173, 185, 186, 198, 220, 247},
+  {119, 150, 173, 185, 185, 198, 220, 247},
+  {119, 150, 173, 185, 185, 198, 220, 247},
+  {119, 150, 173, 185, 185, 198, 220, 247},
+  {119, 150, 173, 185, 185, 198, 220, 247},
+  {118, 150, 173, 185, 185, 198, 220, 247},
+  {118, 149, 173, 184, 185, 198, 220, 247},
+  {118, 149, 172, 184, 185, 198, 220, 247},
+  {117, 149, 172, 184, 185, 198, 220, 247},
+  {117, 149, 172, 184, 185, 198, 220, 247},
+  {117, 149, 172, 184, 185, 198, 220, 247},
+  {116, 148, 172, 184, 185, 198, 220, 247},
+  {116, 148, 171, 184, 184, 198, 220, 247},
+  {116, 148, 171, 184, 184, 197, 220, 247},
+  {115, 147, 171, 183, 184, 197, 220, 247},
+  {115, 147, 171, 183, 184, 197, 220, 247},
+  {114, 147, 170, 183, 184, 197, 219, 247},
+  {114, 146, 170, 183, 183, 197, 219, 247},
+  {113, 146, 170, 183, 183, 197, 219, 247},
+  {113, 145, 170, 182, 183, 196, 219, 247},
+  {112, 145, 169, 182, 183, 196, 219, 247},
+  {112, 145, 169, 182, 182, 196, 219, 246},
+  {111, 144, 168, 181, 182, 196, 219, 246},
+  {111, 144, 168, 181, 182, 195, 219, 246},
+  {110, 143, 168, 181, 181, 195, 218, 246},
+  {109, 143, 167, 180, 181, 195, 218, 246}
+};
+
+const int posicoes_agosto[31][8] PROGMEM = {
+  {109, 142, 167, 180, 181, 195, 218, 246},
+  {108, 141, 166, 180, 180, 194, 218, 246},
+  {107, 141, 166, 179, 180, 194, 218, 246},
+  {107, 140, 165, 179, 180, 194, 218, 246},
+  {106, 140, 165, 178, 179, 194, 217, 246},
+  {105, 139, 164, 178, 179, 193, 217, 246},
+  {105, 138, 164, 177, 178, 193, 217, 246},
+  {104, 138, 163, 177, 178, 193, 217, 246},
+  {103, 137, 163, 176, 177, 192, 217, 246},
+  {102, 136, 162, 176, 177, 192, 217, 246},
+  {101, 136, 162, 175, 176, 192, 216, 246},
+  {101, 135, 161, 175, 176, 191, 216, 245},
+  {100, 134, 160, 174, 175, 191, 216, 245},
+  {99, 134, 160, 174, 175, 190, 216, 245},
+  {98, 133, 159, 173, 174, 190, 216, 245},
+  {97, 132, 159, 173, 174, 190, 215, 245},
+  {96, 131, 158, 172, 173, 189, 215, 245},
+  {95, 131, 157, 171, 173, 189, 215, 245},
+  {95, 130, 157, 171, 172, 189, 215, 245},
+  {94, 129, 156, 170, 172, 188, 215, 245},
+  {93, 128, 155, 169, 171, 188, 214, 245},
+  {92, 127, 154, 169, 171, 187, 214, 245},
+  {91, 126, 154, 168, 170, 187, 214, 245},
+  {90, 126, 153, 167, 169, 187, 214, 245},
+  {89, 125, 152, 167, 169, 186, 213, 245},
+  {88, 124, 152, 166, 168, 186, 213, 244},
+  {87, 123, 151, 165, 168, 185, 213, 244},
+  {86, 122, 150, 165, 167, 185, 213, 244},
+  {85, 121, 149, 164, 166, 185, 213, 244},
+  {84, 120, 148, 163, 166, 184, 212, 244},
+  {83, 119, 148, 162, 165, 184, 212, 244}
+};
+
+const int posicoes_setembro[30][8] PROGMEM = {
+  {82, 118, 147, 162, 164, 183, 212, 244},
+  {81, 118, 146, 161, 164, 183, 212, 244},
+  {80, 117, 145, 160, 163, 183, 212, 244},
+  {79, 116, 144, 159, 163, 182, 212, 244},
+  {78, 115, 144, 159, 162, 182, 211, 244},
+  {77, 114, 143, 158, 161, 181, 211, 244},
+  {76, 113, 142, 157, 161, 181, 211, 244},
+  {75, 112, 141, 156, 160, 181, 211, 244},
+  {73, 111, 140, 156, 159, 180, 211, 244},
+  {72, 110, 140, 155, 159, 180, 211, 244},
+  {71, 109, 139, 154, 158, 180, 210, 244},
+  {70, 108, 138, 153, 158, 179, 210, 244},
+  {69, 107, 137, 152, 157, 179, 210, 244},
+  {68, 106, 136, 152, 156, 179, 210, 244},
+  {67, 105, 135, 151, 156, 178, 210, 244},
+  {66, 104, 135, 150, 155, 178, 210, 244},
+  {65, 103, 134, 149, 155, 178, 210, 244},
+  {64, 102, 133, 149, 154, 177, 210, 244},
+  {63, 101, 132, 148, 153, 177, 210, 244},
+  {62, 100, 131, 147, 153, 177, 210, 244},
+  {61, 99, 130, 146, 152, 176, 210, 244},
+  {60, 98, 130, 145, 152, 176, 209, 244},
+  {59, 97, 129, 145, 151, 176, 209, 244},
+  {58, 97, 128, 144, 151, 176, 209, 245},
+  {57, 96, 127, 143, 150, 176, 209, 245},
+  {56, 95, 127, 143, 150, 175, 209, 245},
+  {55, 94, 126, 142, 149, 175, 209, 245},
+  {54, 93, 125, 141, 149, 175, 210, 245},
+  {53, 92, 124, 140, 148, 175, 210, 245},
+  {52, 91, 124, 140, 148, 175, 210, 245}
+};
+
+const int posicoes_outubro[31][8] PROGMEM = {
+  {51, 90, 123, 139, 147, 175, 210, 245},
+  {50, 89, 122, 138, 147, 174, 210, 246},
+  {49, 88, 121, 138, 146, 174, 210, 246},
+  {48, 87, 121, 137, 146, 174, 210, 246},
+  {47, 87, 120, 137, 146, 174, 210, 246},
+  {46, 86, 119, 136, 145, 174, 210, 246},
+  {45, 85, 119, 135, 145, 174, 210, 247},
+  {44, 84, 118, 135, 145, 174, 211, 247},
+  {43, 83, 117, 134, 144, 174, 211, 247},
+  {42, 82, 117, 134, 144, 174, 211, 247},
+  {41, 82, 116, 133, 144, 174, 211, 248},
+  {41, 81, 116, 133, 144, 174, 211, 248},
+  {40, 80, 115, 132, 143, 174, 212, 248},
+  {39, 79, 114, 132, 143, 175, 212, 248},
+  {38, 79, 114, 131, 143, 175, 212, 249},
+  {37, 78, 113, 131, 143, 175, 213, 249},
+  {37, 77, 113, 131, 143, 175, 213, 249},
+  {36, 77, 112, 130, 143, 175, 213, 250},
+  {35, 76, 112, 130, 143, 175, 214, 250},
+  {34, 75, 111, 130, 143, 176, 214, 251},
+  {34, 75, 111, 129, 143, 176, 214, 251},
+  {33, 74, 111, 129, 143, 176, 215, 251},
+  {32, 73, 110, 129, 143, 177, 215, 252},
+  {32, 73, 110, 129, 143, 177, 215, 252},
+  {31, 72, 109, 129, 143, 177, 216, 253},
+  {31, 72, 109, 128, 143, 178, 216, 253},
+  {30, 71, 109, 128, 143, 178, 217, 253},
+  {29, 71, 108, 128, 143, 178, 217, 254},
+  {29, 70, 108, 128, 143, 179, 218, 254},
+  {28, 70, 108, 128, 144, 179, 218, 255},
+  {28, 69, 108, 128, 144, 180, 219, 255}
+};
+
+const int posicoes_novembro[30][8] PROGMEM = {
+  {27, 69, 107, 128, 144, 180, 219, 256},
+  {27, 68, 107, 128, 144, 181, 220, 256},
+  {26, 68, 107, 128, 145, 181, 221, 257},
+  {26, 67, 107, 128, 145, 182, 221, 257},
+  {26, 67, 107, 129, 145, 182, 222, 258},
+  {25, 67, 106, 129, 146, 183, 222, 258},
+  {25, 66, 106, 129, 146, 184, 223, 259},
+  {24, 66, 106, 129, 147, 184, 223, 259},
+  {24, 66, 106, 129, 147, 185, 224, 260},
+  {24, 66, 106, 130, 147, 185, 225, 261},
+  {23, 65, 106, 130, 148, 186, 225, 261},
+  {23, 65, 106, 130, 148, 187, 226, 262},
+  {23, 65, 106, 131, 149, 187, 227, 262},
+  {23, 65, 106, 131, 149, 188, 227, 263},
+  {22, 64, 106, 131, 150, 189, 228, 263},
+  {22, 64, 106, 132, 150, 189, 229, 264},
+  {22, 64, 106, 132, 151, 190, 229, 264},
+  {22, 64, 106, 133, 152, 190, 230, 265},
+  {22, 64, 106, 133, 152, 191, 230, 266},
+  {22, 64, 106, 134, 153, 192, 231, 266},
+  {22, 64, 106, 134, 153, 192, 232, 267},
+  {22, 64, 106, 135, 154, 193, 232, 267},
+  {21, 64, 106, 135, 154, 194, 233, 268},
+  {21, 64, 106, 136, 155, 194, 233, 268},
+  {21, 64, 106, 136, 155, 195, 234, 269},
+  {21, 64, 107, 137, 156, 196, 235, 269},
+  {21, 64, 107, 137, 157, 196, 235, 270},
+  {21, 64, 107, 138, 157, 197, 236, 270},
+  {22, 64, 107, 139, 158, 197, 236, 271},
+  {22, 64, 107, 139, 158, 198, 237, 271}
+};
+
+const int posicoes_dezembro[31][8] PROGMEM = {
+  {22, 64, 107, 140, 159, 198, 237, 271},
+  {22, 64, 108, 140, 159, 199, 238, 272},
+  {22, 64, 108, 141, 159, 199, 238, 272},
+  {22, 64, 108, 142, 160, 200, 239, 272},
+  {22, 64, 108, 142, 160, 200, 239, 273},
+  {22, 65, 109, 143, 161, 201, 239, 273},
+  {22, 65, 109, 143, 161, 201, 240, 273},
+  {23, 65, 109, 144, 161, 201, 240, 274},
+  {23, 65, 109, 145, 162, 202, 240, 274},
+  {23, 65, 110, 145, 162, 202, 240, 274},
+  {23, 66, 110, 146, 162, 202, 241, 274},
+  {23, 66, 110, 147, 162, 202, 241, 274},
+  {24, 66, 111, 147, 163, 203, 241, 275},
+  {24, 67, 111, 148, 163, 203, 241, 275},
+  {24, 67, 111, 148, 163, 203, 241, 275},
+  {25, 67, 112, 149, 163, 203, 241, 275},
+  {25, 67, 112, 149, 163, 203, 241, 275},
+  {25, 68, 112, 150, 163, 203, 241, 275},
+  {25, 68, 113, 150, 163, 203, 241, 275},
+  {26, 68, 113, 151, 163, 203, 241, 275},
+  {26, 69, 113, 152, 163, 203, 241, 275},
+  {26, 69, 114, 152, 163, 203, 241, 275},
+  {27, 70, 114, 153, 163, 203, 241, 275},
+  {27, 70, 115, 153, 163, 203, 241, 275},
+  {27, 70, 115, 154, 163, 203, 241, 275},
+  {28, 71, 115, 154, 163, 203, 241, 275},
+  {28, 71, 116, 155, 163, 202, 241, 274},
+  {29, 72, 116, 155, 163, 202, 241, 274},
+  {29, 72, 117, 155, 163, 202, 240, 274},
+  {29, 72, 117, 156, 163, 202, 240, 274},
+  {30, 73, 118, 156, 163, 202, 240, 274}
+};
+
+const int posicoes_mes[12][1] PROGMEM = { {164}, {146}, {114}, {71}, {34}, {12}, {8}, {25}, {58}, {100}, {138}, {161} };
+
+void setup() {
+  Serial.begin(9600);
+  Wire.begin();
+
+  pinMode(IN1, OUTPUT); 
+  pinMode(IN2, OUTPUT); 
+  pinMode(ENA, OUTPUT);
+
+  pinMode(IN3, OUTPUT); 
+  pinMode(IN4, OUTPUT); 
+  pinMode(ENB, OUTPUT);
+
+  rtc.initClock();         
+  rtc.setDate((byte)17,(byte)5,(byte)7,(byte)1,(byte)25);
+  rtc.setTime((byte)13,(byte)1,(byte)00);
+
+  moverMotorParaPosicaoInicial();
+}
+
+void moverMotorParaPosicaoInicial() {
+  Serial.println("Iniciando posicionamento inicial...");
+
+  // ---- 1. Mover Motor 2 até posição de mês ----
+  while (true) {
+    int pot2 = analogRead(potPin2);
+    posAtual2 = ((float)(pot2 - val_min2) / (val_max2 - val_min2)) * (POS_MAX2 - POS_MIN2) + POS_MIN2;
+
+    int mes = rtc.getMonth();
+    int indiceMes = constrain(mes - 1, 0, 11);
+    posDesejada2 = ((float)pgm_read_word_near(&(posicoes_mes[indiceMes][0])) / 200.0) * (POS_MAX2 - POS_MIN2) + POS_MIN2;
+    erro2 = posDesejada2 - posAtual2;
+
+    if (abs(erro2) <= tolerancia) {
+      analogWrite(ENB, 0);
+      digitalWrite(IN3, LOW);
+      digitalWrite(IN4, LOW);
+      break;
+    }
+
+    if (erro2 > tolerancia) {
+      digitalWrite(IN3, HIGH);
+      digitalWrite(IN4, LOW);
+      analogWrite(ENB, 200);
+    } else if (erro2 < -tolerancia) {
+      digitalWrite(IN3, LOW);
+      digitalWrite(IN4, HIGH);
+      analogWrite(ENB, 200);
+    }
+    delay(1000);
+
+    Serial.print(" | Pos2: "); Serial.print(posAtual2); Serial.print("/"); Serial.print(posDesejada2);
+    Serial.print(" | Erro: "); Serial.print(erro2);
+    Serial.println();
+  }
+
+  delay(5000);
+
+  // ---- 2. Mover Motor 1 até posição de hora ----
+  while (true) {
+    int pot1 = analogRead(potPin1);
+    posAtual1 = ((float)(pot1 - val_min1) / (val_max1 - val_min1)) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+
+    int hora = rtc.getHour();
+    int minuto = rtc.getMinute();
+    int dia = rtc.getDay();
+    int mes = rtc.getMonth();
+    int indiceDia = constrain(dia - 1, 0, 30);
+    int indiceHora = constrain(hora - 9, 0, 7);
+
+    if(mes == 1){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_janeiro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 2){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_fevereiro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 3){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_marco[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 4){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_abril[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 5){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_maio[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 6){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_junho[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 7){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_julho[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 8){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_agosto[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 9){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_setembro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 10){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_outubro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 11){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_novembro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }else if(mes == 12){
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_dezembro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    }
+
+    erro1 = posDesejada1 - posAtual1;
+
+    if (abs(erro1) <= tolerancia) {
+      analogWrite(ENA, 0);
+      digitalWrite(IN1, LOW);
+      digitalWrite(IN2, LOW);
+      break;
+    }
+
+    if (erro1 > tolerancia) {
+      digitalWrite(IN1, HIGH);
+      digitalWrite(IN2, LOW);
+      analogWrite(ENA, 200);
+    } else if (erro1 < -tolerancia) {
+      digitalWrite(IN1, LOW);
+      digitalWrite(IN2, HIGH);
+      analogWrite(ENA, 200);
+    }
+
+    delay(1000);
+
+    Serial.print(" | Pos1: "); Serial.print(posAtual1); Serial.print("/"); Serial.print(posDesejada1);
+    Serial.print(" | Erro: "); Serial.print(erro1);
+    Serial.println();
+  }
+
+  // ---- 3. Motores prontos ----
+  analogWrite(ENA, 0);
+  analogWrite(ENB, 0);
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+
+  Serial.println("Posicionamento inicial concluído!");
+}
+
+void loop() {
+
+  int hora = rtc.getHour();
+  int minuto = rtc.getMinute();
+  int segundo = rtc.getSecond();
+  int dia = rtc.getDay();
+  int mes = rtc.getMonth();
+  int ano = rtc.getYear();
+
+  FSM1_VAR.RTC_TIME = hora*10000 + minuto*100 + segundo;
+  FSM1_VAR.RTC_DATE = ano*10000 + mes*100 + dia;
+
+  // ======= Reinicia flag à meia-noite =======
+  if (hora == 0 && minuto == 0 && segundo < 5) {
+    motor2_ajustado = false;
+  }
+
+  // Número de dias em cada mês
+  const int diasNoMes[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+
+  if(hora >= 9 && hora <= 18){
+    // ================= Motor 1 (hora) =================
+    int pot1 = analogRead(potPin1);
+    posAtual1 = ((float)(pot1 - val_min1) / (val_max1 - val_min1)) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+    static float ultimaPosDesejada1 = 0.0;
+
+    int indiceDia;
+    int indiceHora;
+    int mesReferencia = mes;   // mês considerado para buscar na tabela de posições
+    int diaReferencia = dia;   // dia considerado para buscar na tabela de posições
+
+    if (hora >= 18) {
+      // Se passou das 18h → considerar posição do próximo dia
+      int diaSeguinte = diaReferencia + 1;
+      int mesSeguinte = mesReferencia;
+
+      // Verifica se passou do último dia do mês
+      if (diaSeguinte > diasNoMes[mesReferencia - 1]) {
+        diaSeguinte = 1;
+        mesSeguinte++;
+        if (mesSeguinte > 12) mesSeguinte = 1;  // janeiro do próximo ano
+      }
+
+      indiceDia = constrain(diaSeguinte - 1, 0, 30);
+      indiceHora = 0;  // índice 0 corresponde a 9h
+      mesReferencia = mesSeguinte;
+      diaReferencia = diaSeguinte;
+    } else {
+      indiceDia = constrain(diaReferencia - 1, 0, 30);
+      indiceHora = constrain(hora - 9, 0, 7);
+    }
+
+    // ================= Seleciona posição conforme mês =================
+    posDesejada1 = ultimaPosDesejada1;
+
+    if(mesReferencia==1) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_janeiro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==2) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_fevereiro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==3) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_marco[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==4) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_abril[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==5) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_maio[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==6) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_junho[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==7) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_julho[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==8) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_agosto[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==9) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_setembro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==10) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_outubro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==11) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_novembro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    } else if(mesReferencia==12) {
+      posDesejada1 = ((float)pgm_read_word_near(&(posicoes_dezembro[indiceDia][indiceHora])) / 300.0) * (POS_MAX1 - POS_MIN1) + POS_MIN1;
+      ultimaPosDesejada1 = posDesejada1;
+    }
+
+    erro1 = posDesejada1 - posAtual1;
+
+    // ====== Controle PID ======
+    unsigned long tempoAtual1 = millis();
+    float dt1 = (tempoAtual1 - tempoAnterior1) / 1000.0;  // em segundos
+    tempoAnterior1 = tempoAtual1;
+
+    // Evita dt muito grande (ex: na primeira execução)
+    if (dt1 > 1.0) dt1 = 0.1;
+
+    // Integral (com anti-windup)
+    integral1 += erro1 * dt1;
+    if (integral1 > 100.0) integral1 = 100.0;
+    if (integral1 < -100.0) integral1 = -100.0;
+
+    // Derivada
+    float derivativo1 = (erro1 - erroAnterior1) / dt1;
+    erroAnterior1 = erro1;
+
+    // Saída PID
+    saidaPID1 = K_p1 * erro1 + K_i1 * integral1 + K_d1 * derivativo1;
+
+    // Saturação da saída PWM
+    if (saidaPID1 > 255) saidaPID1 = 255;
+    if (saidaPID1 < -255) saidaPID1 = -255;
+    pwm1 = abs(saidaPID1);
+    if (abs(erro1) <= tolerancia) {
+      pwm1 = 0;
+    } else {
+      if (abs(saidaPID1) < 200) pwm1 = 200;
+    }
+
+    if (erro1 > tolerancia) {
+      digitalWrite(IN1, HIGH);
+      digitalWrite(IN2, LOW);
+      analogWrite(ENA, pwm1);
+    } else if (erro1 < -tolerancia) {
+      digitalWrite(IN1, LOW);
+      digitalWrite(IN2, HIGH);
+      analogWrite(ENA, pwm1);
+    } else {
+      analogWrite(ENA, 0);
+      digitalWrite(IN1, LOW);
+      digitalWrite(IN2, LOW);
+    }
+  }
+
+  // ================= Motor 2 (mês) =================
+  if(hora == 8 && !motor2_ajustado){
+    int pot2 = analogRead(potPin2);
+    posAtual2 = ((float)(pot2 - val_min2) / (val_max2 - val_min2)) * (POS_MAX2 - POS_MIN2) + POS_MIN2;
+
+    // ----- Cálculo do erro -----
+    int indiceMes = constrain(mes - 1, 0, 11);
+    posDesejada2 = ((float)pgm_read_word_near(&(posicoes_mes[indiceMes][0])) / 200.0) * (POS_MAX2 - POS_MIN2) + POS_MIN2;
+    erro2 = posDesejada2 - posAtual2;
+
+    // ====== Controle PID ======
+    unsigned long tempoAtual2 = millis();
+    float dt2 = (tempoAtual2 - tempoAnterior2) / 1000.0;  // em segundos
+    tempoAnterior2 = tempoAtual2;
+
+    // Evita dt muito grande
+    if (dt2 > 1.0) dt2 = 0.1;
+
+    // Integral (com anti-windup)
+    integral2 += erro2 * dt2;
+    if (integral2 > 100.0) integral2 = 100.0;
+    if (integral2 < -100.0) integral2 = -100.0;
+
+    // Derivada
+    float derivativo2 = (erro2 - erroAnterior2) / dt2;
+    erroAnterior2 = erro2;
+
+    // Saída PID
+    saidaPID2 = K_p2 * erro2 + K_i2 * integral2 + K_d2 * derivativo2;
+
+    // Saturação da saída PWM
+    if (saidaPID2 > 255) saidaPID2 = 255;
+    if (saidaPID2 < -255) saidaPID2 = -255;
+    pwm2 = abs(saidaPID2);
+    if (abs(erro2) <= tolerancia) {
+      pwm2 = 0;
+    } else {
+      if (abs(saidaPID2) < 200) pwm2 = 200;
+    }
+
+    if (erro2 > tolerancia) {
+      digitalWrite(IN3, HIGH);
+      digitalWrite(IN4, LOW);
+      analogWrite(ENB, pwm2);
+    } else if (erro2 < -tolerancia) {
+      digitalWrite(IN3, LOW);
+      digitalWrite(IN4, HIGH);
+      analogWrite(ENB, pwm2);
+    } else {
+      analogWrite(ENB, 0);
+      digitalWrite(IN3, LOW);
+      digitalWrite(IN4, LOW);
+    }
+    motor2_ajustado = true;
+  }
+
+  // ================= Debug =================
+  Serial.print("Data: "); Serial.print(dia); Serial.print("/"); Serial.print(mes); Serial.print("/"); Serial.print(2000+ano);
+  Serial.print("  Hora: "); Serial.print(hora); Serial.print(":"); Serial.print(minuto); Serial.print(":"); Serial.print(segundo);
+  Serial.print(" | Pos1: "); Serial.print(posAtual1); Serial.print("/"); Serial.print(posDesejada1);
+  Serial.print(" | Pos2: "); Serial.print(posAtual2); Serial.print("/"); Serial.print(posDesejada2);
+  Serial.print(" | Erro: "); Serial.print(erro1); Serial.print("/"); Serial.print(erro2);
+  Serial.print(" | Controle1: "); Serial.print(saidaPID1); Serial.print("/"); Serial.print(pwm1);
+  Serial.print(" | Controle2: "); Serial.print(saidaPID2); Serial.print("/"); Serial.print(pwm2);
+  Serial.println();
+
+  delay(1000);
+}
